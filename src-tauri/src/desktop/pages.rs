@@ -28,7 +28,7 @@ pub(super) fn display(app: &AppHandle) {
             let _ = layout::fit(&view.window(), &view);
             let _ = view.show();
             let _ = view.set_focus();
-            read_theme(app, id);
+            read_appearance(app, id);
         } else if let Some(shell) = app.get_webview(MANAGER) {
             let _ = shell.set_focus();
         }
@@ -59,7 +59,11 @@ pub fn metadata(app: &AppHandle, id: u32, title: Option<String>, url: Option<&Ur
         && endpoint::web_url(url)
         && url.origin() == tab.entry.origin()
     {
-        tab.entry = endpoint::home(url);
+        let entry = endpoint::home(url);
+        if entry != tab.entry {
+            tab.brand = None;
+            tab.entry = entry;
+        }
     }
     if let Some(title) = title {
         // WebView2 在没有文档标题时可能提供整个 URL，不能让登录参数出现在标签上。
@@ -75,26 +79,45 @@ pub fn metadata(app: &AppHandle, id: u32, title: Option<String>, url: Option<&Ur
     notify(app);
 }
 
-/// 只读页面声明的明暗模式，既不注入脚本桥，也不接受网页发来的桌面命令。
-pub(super) fn read_theme(app: &AppHandle, id: u32) {
+/// 与主题一起读取当前 ACP 的品牌。只返回用于匹配的 ID，不接收网页图稿或链接。
+pub(super) fn read_appearance(app: &AppHandle, id: u32) {
     let Some(view) = app.get_webview(&label(id)) else {
         return;
     };
     let app = app.clone();
     let _ = view.eval_with_callback(
-        "getComputedStyle(document.documentElement).colorScheme",
+        r#"(() => {
+          const scheme = getComputedStyle(document.documentElement).colorScheme
+          const mode = new URLSearchParams(location.search).get('mode')
+          const web = globalThis.__DSH_CODEX_WEB_MODE__
+          const agent = mode?.startsWith('acp:') ? mode.slice(4) : null
+          const source = agent && (web?.acpAgents?.find(a => a.id === agent)
+            ?? web?.drainingAcpAgents?.find(a => a.id === agent))
+          return [scheme, mode, source?.brand]
+        })()"#,
         move |value| {
-            let dark = match value.as_str() {
-                "\"dark\"" => Some(true),
-                "\"light\"" => Some(false),
+            let Ok((scheme, mode, brand)) =
+                serde_json::from_str::<(String, Option<String>, Option<String>)>(&value)
+            else {
+                return;
+            };
+            let dark = match scheme.as_str() {
+                "dark" => Some(true),
+                "light" => Some(false),
                 _ => None,
             };
             let desktop = app.state::<Desktop>();
             let mut session = desktop.session.lock().unwrap();
-            if let Some(tab) = session.tabs.get_mut(id)
-                && tab.dark != dark
-            {
+            let Some(tab) = session.tabs.get_mut(id) else {
+                return;
+            };
+            // 地址可在异步读取期间切换，旧模式的结果不能覆盖新图标。
+            if tab.entry.query_pairs().next().map(|(_, v)| v).as_deref() != mode.as_deref() {
+                return;
+            }
+            if tab.dark != dark || tab.brand != brand {
                 tab.dark = dark;
+                tab.brand = brand;
                 drop(session);
                 notify(&app);
             }

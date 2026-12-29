@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { verifyTabs, openLink } from './tabs.mjs'
+import { verifyTabs, openLink, checkMode } from './tabs.mjs'
 import { chromium } from 'playwright-core'
 
 assert.equal(process.env.AGENT_TEST_DESKTOP, 'WinSta0\\AgentTest')
@@ -274,6 +274,11 @@ async function real(origin) {
     await task.getByText('专项任务', {exact: true}).first().click({timeout: 18000})
     await task.getByText('专项任务已完成', {exact:true}).first().waitFor()
     await until(async () => (await manager.getByRole('tab').nth(2).getAttribute('title')).includes('专项任务'), '显示任务标题')
+    const tabs = manager.getByRole('tab')
+    await checkMode(tabs.first(), 'harness-hub', 'DeepSeek Harness', '聚合')
+    await checkMode(tabs.nth(1), 'codex', '编译检查', 'Codex')
+    await checkMode(tabs.nth(2), 'codex', '专项任务', 'Codex')
+    await manager.locator('.tab-bar').screenshot({ path: '.runtime/modes-light.png' })
     native('capture', '.runtime/codex.png')
     await manager.getByRole('tab').nth(1).click()
     await visible(review)

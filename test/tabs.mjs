@@ -17,6 +17,52 @@ export async function openLink(page, path) {
   await page.evaluate(() => document.querySelector('#test-new-tab').remove())
 }
 
+// 在实际 WebView2 中核对标签可见文字、图稿加载和辅助名称，避免只检查样式规则。
+export async function checkMode(tab, icon, caption, name) {
+  const result = await tab.evaluate(async tab => {
+    const mark = tab.querySelector('.mode-icon')
+    const style = getComputedStyle(mark)
+    const image = new Image()
+    image.src = style.maskImage.slice(5, -2)
+    await image.decode()
+    const bounds = mark.getBoundingClientRect()
+    return {
+      path: new URL(image.src).pathname,
+      text: tab.innerText,
+      name: tab.getAttribute('aria-label'),
+      title: tab.title,
+      visible: bounds.width > 0 && bounds.height > 0 && style.backgroundColor === style.color,
+    }
+  })
+  assert.equal(result.path, '/modes/' + icon + '-icon.svg')
+  assert.equal(result.text, caption)
+  assert.equal(result.visible, true)
+  assert.equal(result.name, name + ' · ' + caption)
+  assert.equal(result.title, result.name)
+}
+
+async function verifyModeChanges(view, selected, until) {
+  await view.evaluate(() => {
+    window.__DSH_CODEX_WEB_MODE__ = { acpAgents: [{ id: 'team-agent', brand: 'antigravity' }] }
+  })
+  for (const [mode, icon, name] of [
+    ['dsh', 'dsh', 'DSH'], ['acp:claude', 'claude', 'claude'], ['acp:grok', 'grok', 'grok'],
+    ['acp:opencode', 'opencode', 'opencode'], ['acp:team-agent', 'antigravity', 'team-agent'],
+    ['acp:custom', 'agent', 'custom'], ['codex', 'codex', 'Codex'],
+  ]) {
+    await view.evaluate(mode => {
+      const url = new URL(location.href)
+      url.searchParams.set('mode', mode)
+      history.replaceState(null, '', url)
+    }, mode)
+    await until(() => selected.evaluate((tab, suffix) =>
+      getComputedStyle(tab.querySelector('.mode-icon')).maskImage.endsWith(suffix), '/' + icon + '-icon.svg")'),
+    '切换标签图标 ' + mode)
+    await checkMode(selected, icon, '长任务', name)
+  }
+  console.log('DSH、ACP 品牌、自定义来源和模式切换通过')
+}
+
 export async function verifyTabs(manager, first, pages, activePage, native, until) {
   const tabs = manager.getByRole('tab')
   const plus = manager.getByRole('button', { name: '新建标签页' })
@@ -52,6 +98,10 @@ export async function verifyTabs(manager, first, pages, activePage, native, unti
   })
   await until(async () => await selected.getAttribute('title') === 'Codex · 长任务', '标签跟随网页标题')
   await until(async () => await manager.locator('.workspace').evaluate(n => getComputedStyle(n).colorScheme) === 'dark', '深色主题')
+  await checkMode(tabs.first(), 'harness-hub', '聚合工作区', '聚合')
+  await checkMode(tabs.nth(1), 'codex', '代码审查', 'Codex')
+  await manager.locator('.tab-bar').screenshot({ path: '.runtime/modes-dark.png' })
+  await verifyModeChanges(third, selected, until)
   const before = await third.evaluate(() => [innerHeight, scrollY])
   await more.click()
   assert.equal(await manager.getByRole('menu').evaluate(n => getComputedStyle(n).backgroundColor), 'rgb(41, 42, 45)')

@@ -21,11 +21,22 @@ function Icon({ name }) {
   </svg>
 }
 
+const modes = new Map([
+  ['aggregate', ['聚合', 'harness-hub']],
+  ['codex', ['Codex', 'codex']],
+  ['dsh', ['DSH', 'dsh']],
+])
+const agentIcons = new Set(['claude', 'grok', 'antigravity', 'opencode'])
+
 function label(tab) {
-  const mode = ({ aggregate: '聚合', codex: 'Codex', dsh: 'DSH' })[tab.mode] || tab.mode?.replace(/^acp:/, '')
-  const title = tab.title.replace(/\s+—\s+DeepSeek Harness$/, '').trim()
-  const text = tab.error ? '加载失败' : tab.loading ? '加载中…' : title || 'DSH Web'
-  return { mode: typeof mode === 'string' && mode !== text ? mode : null, text }
+  // ACP 的自定义 ID 与品牌可以不同。网页只提供标识，图稿始终取自本地。
+  const agent = tab.mode?.replace(/^acp:/, '')
+  const brand = tab.brand ?? agent
+  const [name, icon] = modes.get(tab.mode) ?? [agent, agentIcons.has(brand) ? brand : 'agent']
+  const caption = tab.title.replace(/\s+—\s+DeepSeek Harness$/, '').trim()
+  const text = tab.error ? '加载失败' : tab.loading ? '加载中…' : caption || 'DSH Web'
+  const title = name && name !== text ? name + ' · ' + text : text
+  return { icon: tab.mode && icon, text, title }
 }
 
 const items = [
@@ -128,8 +139,7 @@ function TabList({ tabs, active }) {
   return <div className="tab-list" role="tablist" aria-label="桌面标签" ref={strip}
     onWheel={event => { if (!event.ctrlKey && !event.deltaX) strip.current.scrollLeft += event.deltaY }}>
     {tabs.map((tab, index) => {
-      const { mode, text } = label(tab)
-      const title = [mode, text].filter(Boolean).join(' · ')
+      const { icon, text, title } = label(tab)
       return <div key={tab.id} className="tab-container" data-marker={marker === index ? 'before'
         : marker === tabs.length && index === marker - 1 ? 'after' : undefined}
         onAuxClick={e => { if (e.button === 1) act('close', { id: tab.id }) }}
@@ -147,7 +157,8 @@ function TabList({ tabs, active }) {
             if (e.key === 'Delete') act('close', { id: tab.id })
           }}
           onClick={e => { if (e.detail === 0) act('select', { id: tab.id }) }}>
-          {mode && <span className="mode">{mode}</span>}
+          {icon && <span className="mode-icon" aria-hidden="true"
+            style={{ maskImage: `url("/modes/${icon}-icon.svg")` }} />}
           <span className={tab.error ? 'problem' : 'caption'}>{text}</span>
         </button>
         <button className="close-tab" title="关闭标签" aria-label={'关闭 ' + title}
@@ -162,13 +173,13 @@ export function Workspace({ state: { tabs, barHeight } }) {
   const [menu, setMenu] = useState(false)
   useEffect(() => { setMenu(false) }, [tabs.active])
   useEffect(() => {
-    // 系统没有网页主题变化事件。只采样当前页面的一个 CSS 值，无需开放网页到宿主的通信。
-    const timer = setInterval(() => { if (!document.hidden) act('theme') }, 2000)
+    // 沿用同一次只读采样，跟随当前页的主题与 ACP 品牌。
+    const timer = setInterval(() => { if (!document.hidden) act('appearance') }, 2000)
     return () => clearInterval(timer)
   }, [])
   return <div className="workspace" style={{ '--bar-height': barHeight + 'px' }}
     data-scheme={tab.dark === null ? undefined : tab.dark ? 'dark' : 'light'}>
-    <nav className="tab-bar" aria-label="桌面" onPointerEnter={() => act('theme')}>
+    <nav className="tab-bar" aria-label="桌面" onPointerEnter={() => act('appearance')}>
       <TabList tabs={tabs.items} active={tabs.active} />
       <button className="tool" title="新建标签页 (Ctrl+T)" aria-label="新建标签页" onClick={() => act('new')}>
         <Icon name="new" />

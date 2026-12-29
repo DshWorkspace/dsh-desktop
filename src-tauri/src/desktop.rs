@@ -3,7 +3,7 @@ use crate::{
     browser, endpoint, layout, placement,
     tabs::{Action, Tabs},
 };
-use pages::{close_page, create_page, discard_pages, display, read_theme};
+use pages::{close_page, create_page, discard_pages, display, read_appearance};
 pub use pages::{metadata, owns, popup};
 use serde::Serialize;
 use std::{fs, path::PathBuf, sync::Mutex};
@@ -254,7 +254,7 @@ pub fn tab_action(app: AppHandle, action: Action) {
         Action::Exit => {
             let _ = app.get_window("main").unwrap().close();
         }
-        Action::Theme => read_theme(&app, id),
+        Action::Appearance => read_appearance(&app, id),
         Action::Focus => {
             if let Some(view) = app.get_webview(&label(id)) {
                 let _ = view.set_focus();

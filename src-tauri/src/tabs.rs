@@ -8,6 +8,7 @@ pub struct Tab {
     pub id: u32,
     pub title: String,
     pub dark: Option<bool>,
+    pub brand: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
     #[serde(rename = "mode", serialize_with = "mode")]
@@ -47,7 +48,7 @@ pub enum Action {
     Clear,
     Exit,
     Focus,
-    Theme,
+    Appearance,
 }
 
 impl Tabs {
@@ -60,6 +61,7 @@ impl Tabs {
             title: String::new(),
             loading: true,
             dark: None,
+            brand: None,
             error: None,
             entry,
         };
