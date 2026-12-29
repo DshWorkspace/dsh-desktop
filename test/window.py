@@ -28,10 +28,6 @@ gui.EnumWindows(match, None)
 window, = matches
 if action == "close":
     gui.PostMessage(window, con.WM_CLOSE, 0, 0)
-elif action in ("manage", "refresh", "clear"):
-    menu = gui.GetSubMenu(gui.GetMenu(window), 0)
-    item = {"manage": 0, "refresh": 1, "clear": 3}[action]
-    gui.PostMessage(window, con.WM_COMMAND, gui.GetMenuItemID(menu, item), 0)
 elif action == "resize":
     gui.MoveWindow(window, 70, 80, 940, 660, True)
 elif action == "maximize":

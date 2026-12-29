@@ -6,10 +6,11 @@ import { createServer } from 'node:http'
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { verifyTabs, openLink } from './tabs.mjs'
 import { chromium } from 'playwright-core'
 
 assert.equal(process.env.AGENT_TEST_DESKTOP, 'WinSta0\\AgentTest')
-const exe = resolve('artifacts/DSH Desktop/DSH Desktop.exe')
+const exe = resolve(process.argv.includes('--stage') ? 'src-tauri/target/x86_64-pc-windows-msvc/release/dsh-desktop.exe' : 'artifacts/DSH Desktop/DSH Desktop.exe')
 assert.match(process.argv[2], /^desktop-[A-Za-z0-9]{6}$/)
 const data = resolve('.runtime', process.argv[2])
 const entry = join(data, 'connection.txt')
@@ -18,7 +19,7 @@ let client, browser, page, manager
 function native(action, ...args) {
   assert.equal(client.exitCode, null)
   return execFileSync('python.exe', ['-I', '-B', 'test/window.py', String(client.pid), action, ...args],
-    { encoding: 'utf8', windowsHide: true }).trim()
+    { encoding: 'utf8', windowsHide: true, timeout: 3500 }).trim()
 }
 
 async function until(check, name) {
@@ -47,19 +48,39 @@ async function open() {
   await until(async () => {
     assert.equal(client.exitCode, null, '应用意外退出')
     const pages = await fetch(url + '/json/list').then(r => r.json()).catch(() => [])
-    return pages.filter(p => p.type === 'page').length === 2 && pages.some(p => p.url.includes('tauri.localhost'))
+    return pages.some(p => p.url.includes('tauri.localhost'))
   }, 'WebView2')
-  browser = await chromium.connectOverCDP(url)
+  // 保留 WebView2 的可见性，避免 Playwright 把隐藏的标签伪装成前台。
+  browser = await chromium.connectOverCDP(url, { noDefaults: true })
   await until(() => {
     const views = browser.contexts().flatMap(c => c.pages())
     manager = views.find(p => p.url().includes('tauri.localhost'))
-    page = views.find(p => p !== manager)
-    return manager && page
-  }, '连接页和工作区')
+    return manager
+  }, '本地界面')
   manager.setDefaultTimeout(6000)
-  page.setDefaultTimeout(8000)
-  await manager.locator('.destination bdi').waitFor({state:'attached'})
+  if (existsSync(entry)) page = await activePage()
+  else await manager.locator('.destination bdi').waitFor()
   return env
+}
+
+function pages() {
+  return browser.contexts().flatMap(context => context.pages()).filter(view => view !== manager)
+}
+
+async function activePage() {
+  await manager.getByRole('tab', { selected: true }).waitFor({timeout: 16000})
+  const view = await until(async () => {
+    for (const candidate of pages()) {
+      if (candidate.url().startsWith('http') && await candidate.evaluate(() => !document.hidden).catch(() => false)) return candidate
+    }
+  }, '活动网页')
+  view.setDefaultTimeout(8000)
+  return view
+}
+
+async function menu(action) {
+  await manager.getByRole('button', { name: '应用菜单' }).click()
+  await manager.getByRole('menuitem', { name: action }).click()
 }
 
 async function close() {
@@ -87,7 +108,7 @@ async function mock() {
     if (req.url === '/pending') return
     if (req.url === '/error') return res.writeHead(503).end()
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end('<textarea></textarea><a href="/next">next</a><a href="/popup" target="_blank">popup</a><iframe srcdoc="<b>预览</b>"></iframe>')
+    res.end('<title>服务测试 — DeepSeek Harness</title><style>body{background:#f8f8f8;min-height:2500px}textarea{height:48px}</style><textarea></textarea><a href="/next">next</a><a href="/popup" target="_blank">popup</a><iframe srcdoc="<b>预览</b>"></iframe>')
   })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
@@ -112,22 +133,35 @@ async function mock() {
   console.log('HTTP 提示、取消与 503 恢复通过')
   const saved = origin + '/proxy/?mode=aggregate'
   await connect(saved + '&token=test#login')
+  page = await activePage()
   await page.waitForSelector('textarea')
-  await visible(page)
   assert.equal(readFileSync(entry, 'utf8'), saved)
+  await manager.getByRole('button', { name: '应用菜单' }).click()
+  await manager.getByRole('menu').waitFor()
+  await delay(250)
+  native('capture', '.runtime/menu.png')
+  await manager.keyboard.press('Escape')
+  await manager.getByRole('menu').waitFor({state: 'hidden'})
   await page.frameLocator('iframe').getByText('预览').waitFor()
   await page.locator('textarea').fill('未发送草稿')
-  native('manage')
+  await menu('管理连接')
   await visible(manager)
   await manager.getByText('返回会话', { exact: true }).click()
   await visible(page)
   assert.equal(await page.locator('textarea').inputValue(), '未发送草稿')
+  await verifyTabs(manager, page, pages, activePage, native, until)
+  assert.equal(readFileSync(entry, 'utf8'), saved)
   await page.getByText('next', { exact: true }).click()
   await page.waitForURL(origin + '/next')
   await page.getByText('popup', { exact: true }).click()
-  await page.waitForURL(origin + '/popup')
+  await until(() => pages().length === 2, '同源新标签')
+  const popup = await activePage()
+  assert.equal(popup.url(), origin + '/popup')
+  assert.equal(page.url(), origin + '/next')
+  await manager.locator('.tab-container').last().locator('.close-tab').click()
+  await visible(page)
   await page.locator('textarea').fill('刷新')
-  native('refresh')
+  await menu('刷新当前页')
   await until(async () => await page.locator('textarea').inputValue() === '', '刷新会话页')
   await page.evaluate(() => { localStorage.setItem('test', 'ok'); document.cookie = 'test=ok; Max-Age=600; path=/' })
   console.log('真实网页、入口脱敏与取消管理通过')
@@ -147,7 +181,7 @@ async function mock() {
   assert.equal(await page.evaluate(() => localStorage.getItem('test')), 'ok')
   assert.match(await page.evaluate(() => document.cookie), /test=ok/)
   console.log('单实例、窗口还原、重开与存储通过')
-  native('manage')
+  await menu('管理连接')
   await visible(manager)
   await connect(origin + '/error', true)
   await manager.getByText(/HTTP 503/).waitFor()
@@ -160,13 +194,22 @@ async function mock() {
   host.listen(Number(new URL(origin).port), '127.0.0.1')
   await once(host, 'listening')
   await manager.getByText('重试', {exact: true}).click()
-  await visible(page)
+  page = await activePage()
   await page.waitForSelector('textarea')
   console.log('服务下线及恢复后重试通过')
-  native('clear')
-  await manager.getByText('确认清除', { exact: true }).click()
-  await until(() => !existsSync(entry), '清除记录')
+  await manager.locator('.close-tab').click()
+  await manager.locator('#address').waitFor()
+  assert.equal(readFileSync(entry, 'utf8'), origin + '/')
   await connect(origin)
+  page = await activePage()
+  await manager.getByRole('button', {name: '新建标签页'}).click()
+  await until(() => pages().length === 2, '清除前的第二个标签')
+  await activePage()
+  await menu('清除登录')
+  await manager.getByText('确认清除', { exact: true }).click()
+  await until(() => !existsSync(entry) && pages().length === 0, '清除记录并释放全部页面')
+  await connect(origin)
+  page = await activePage()
   await page.waitForSelector('textarea')
   assert.equal(await page.evaluate(() => localStorage.getItem('test')), null)
   assert.equal(await page.evaluate(() => document.cookie), '')
@@ -177,8 +220,9 @@ async function mock() {
 
 async function real(origin) {
   await open()
-  await connect(origin)
-  await visible(page)
+  const useCodex = process.argv.includes('--codex')
+  await connect(origin + (useCodex ? '/?mode=aggregate' : ''))
+  page = await activePage()
   await page.locator('#auth-pair-request').click()
   const code = page.locator('#auth-pair-code')
   await code.waitFor()
@@ -217,24 +261,50 @@ async function real(origin) {
     await until(async () => await attachments.locator('button').count() > count, kind + ' 图片附件')
   }
   console.log('DSH 配对、输入、图片选择与网页粘贴和拖放通过')
+  if (useCodex) {
+    assert.equal(await page.evaluate(() => window.__DSH_CODEX_WEB_MODE__?.mode), 'aggregate')
+    await openLink(page, '/?mode=codex')
+    await until(() => pages().length === 2, '打开 Codex')
+    const review = await activePage()
+    await review.getByText('编译检查', {exact: true}).first().click({timeout: 18000})
+    await review.getByText('编译检查已完成', {exact: true}).first().waitFor()
+    await manager.getByRole('button', {name:'新建标签页'}).click()
+    await until(() => pages().length === 3, '第二个 Codex')
+    const task = await activePage()
+    await task.getByText('专项任务', {exact: true}).first().click({timeout: 18000})
+    await task.getByText('专项任务已完成', {exact:true}).first().waitFor()
+    await until(async () => (await manager.getByRole('tab').nth(2).getAttribute('title')).includes('专项任务'), '显示任务标题')
+    native('capture', '.runtime/codex.png')
+    await manager.getByRole('tab').nth(1).click()
+    await visible(review)
+    await review.getByText('编译检查已完成', {exact:true}).first().waitFor()
+    await manager.getByRole('tab').first().click()
+    await visible(page)
+    assert.match(await editor.textContent(), /独立窗口 DSH/)
+    await attachments.locator('button').first().waitFor()
+    assert.equal(readFileSync(entry,'utf8'), origin + '/?mode=aggregate')
+    console.log('聚合页保留输入和附件、Codex 同模式两个独立任务通过')
+  }
   await close()
   await open()
   await visible(page)
   await page.locator('[data-composer-card]').first().waitFor({ timeout: 12000 })
   assert.equal(await page.locator('#auth-pair-request').count(), 0)
+  assert.equal(pages().length,1)
   console.log('真实 DSH 服务免登录重开通过')
   await close()
 }
 
 try {
-  if (process.argv[3]) await real(process.argv[3])
+  if (process.argv[3] !== 'mock') await real(process.argv[3])
   else await mock()
 } catch (error) {
+  console.error(error)
   if (client?.exitCode === null) {
     try { native('capture', '.runtime/error.png') } catch {}
     console.error(await manager?.locator('body').innerText({ timeout: 1500 }).catch(() => '连接页不可见'))
+    console.error('WebViews', await Promise.all(pages().map(p => p.evaluate(() => [location.pathname, document.visibilityState,document.body.innerText.slice(0,340)]).catch(()=>''))))
     if (page) console.error('工作区状态', await page.evaluate(() => [location.pathname, document.visibilityState, document.body.innerText.slice(0, 300)]).catch(() => '不可用'))
   }
-  console.error(error)
   process.exit(1)
 }

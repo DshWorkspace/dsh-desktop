@@ -5,7 +5,7 @@
   "scripts": {
     "build": "vite build",
     "package:win": "npm run build && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package.ps1",
-    "test": "npm run package:win && node test/integration.mjs"
+    "test": "npm run package:win -- -StageOnly && node test/integration.mjs --stage"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",

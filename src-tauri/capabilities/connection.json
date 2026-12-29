@@ -1,9 +1,9 @@
 {
   "identifier": "connection",
-  "description": "只有内置连接页可以管理地址和清除登录",
+  "description": "只有内置界面可管理连接和桌面标签",
   "webviews": ["connection"],
   "permissions": [
     "allow-status", "allow-inspect-address", "allow-connect", "allow-back",
-    "allow-clear-login", "core:event:allow-listen", "core:event:allow-unlisten"
+    "allow-clear-login", "allow-tab-action", "allow-menu-region", "core:event:allow-listen", "core:event:allow-unlisten"
   ]
 }

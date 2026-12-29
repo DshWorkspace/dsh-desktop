@@ -6,6 +6,8 @@ fn main() {
         "connect",
         "back",
         "clear_login",
+        "tab_action",
+        "menu_region",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("无法生成桌面资源");

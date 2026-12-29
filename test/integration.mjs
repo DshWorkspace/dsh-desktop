@@ -1,4 +1,5 @@
 // 仅在 WSL 侧运行，批准本次随机端口、空 Profile 的测试申请。启动凭据不传给桌面驱动。
+import { codexProfile } from './codex.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -13,7 +14,7 @@ async function desktop(origin, approve) {
   const data = await mkdtemp(join(temp, 'desktop-'))
   const launcher = process.env.DESKTOP_TEST || join(process.env.HOME, '.codex/skills/windows-desktop-test/scripts/desktop.py')
   const driver = spawn(launcher, ['--timeout', '100', '--', 'node.exe', 'test/desktop.mjs', basename(data),
-    ...(origin ? [origin] : [])], { stdio: ['ignore', 'pipe', 'inherit'] })
+    origin || 'mock', ...(process.argv.includes('--stage') ? ['--stage'] : []), ...(origin && process.env.DSH_CODEX_DIR ? ['--codex'] : [])], { stdio: ['ignore', 'pipe', 'inherit'] })
   const finished = once(driver, 'close')
   try {
     for await (const line of createInterface({ input: driver.stdout })) {
@@ -38,9 +39,10 @@ await writeFile(join(home, 'storages/workspace.json'), JSON.stringify({
   global: { initialized: true, workspaceIds: [id], defaultWorkspaceId: id, archivedSessionIds: [], pinnedSessionIds: [] },
   tables: { workspaces: { [id]: { title: 'Desktop Test', path: home, sessionIds: [], createdAt: now, updatedAt: now } } },
 }))
-const host = spawn(process.env.DSH_BIN || 'dsh', ['web', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
+const codex = process.env.DSH_CODEX_DIR ? await codexProfile(home, process.env.DSH_CODEX_DIR) : null
+const host = spawn(process.env.DSH_BIN || 'dsh', [codex ? 'test-desktop' : 'web', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
   cwd: home, stdio: ['ignore', 'pipe', 'inherit'],
-  env: { ...process.env, HOME: home, DSH_HOME: home, TMPDIR: home, CODEX_HOME: join(home, 'codex'),
+  env: { ...process.env, HOME: home, DSH_HOME: home, DSH_CODEX_SOCKET: codex?.socketPath || join(home, 'unused.sock'), TMPDIR: home, CODEX_HOME: join(home, 'codex'),
     DEEPSEEK_API_KEY: 'test', DEEPSEEK_BASE_URL: 'http://127.0.0.1:1', CI: '1' },
 })
 const stopped = once(host, 'close')
@@ -85,5 +87,6 @@ try {
 } finally {
   if (host.exitCode === null) host.kill()
   await stopped
+  await codex?.close()
   await rm(home, { recursive: true, force: true })
 }

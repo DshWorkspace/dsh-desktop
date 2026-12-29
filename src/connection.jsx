@@ -3,9 +3,9 @@ import { createRoot } from 'react-dom/client'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import './connection.css'
+import { Workspace } from './workspace.jsx'
 
-function Connection() {
-  const [state, setState] = useState(null)
+function Connection({ state }) {
   const [address, setAddress] = useState('')
   const [preview, setPreview] = useState(null)
   const target = preview?.address === address ? preview : null
@@ -13,20 +13,15 @@ function Connection() {
   const [confirm, setConfirm] = useState(null)
   const input = useRef()
   const busy = state?.busy
-  const connected = state?.connected
+  const connected = !busy && state.tabs.items.length > 0
 
+  // 标签标题更新也会产生通知，不能因此覆盖正在输入的连接地址。
   useEffect(() => {
-    // 重连和更换地址后仅在本地表单显示脱敏入口，避免下次提交重放邀请。
-    function update(next) {
-      setState(next)
-      setPreview(previous => previous?.address === next.address ? previous : null)
-      setAddress(next.address)
-      setError(next.error || '')
-      setConfirm(next.askClear ? 'clear' : null)
-    }
-    listen('connection-state', ({ payload }) => update(payload))
-      .then(() => invoke('status')).then(update).catch(() => setError('连接管理器未能启动，请重启应用。'))
-  }, [])
+    setPreview(previous => previous?.address === state.address ? previous : null)
+    setAddress(state.address)
+    setError(state.error || '')
+    setConfirm(state.askClear ? 'clear' : null)
+  }, [state.address, state.error, state.askClear, busy])
 
   useEffect(() => {
     let current = true
@@ -39,8 +34,8 @@ function Connection() {
   }, [address])
 
   useEffect(() => {
-    if (state && !document.hidden && !busy && !confirm) input.current?.focus()
-  }, [state, busy, confirm])
+    if (!document.hidden && !busy && !confirm) input.current?.focus()
+  }, [busy, confirm])
 
   async function run(command, args) {
     setError('')
@@ -54,7 +49,7 @@ function Connection() {
 
   async function submit(event) {
     event.preventDefault()
-    if (busy || !state?.available) return
+    if (busy) return
     if (confirm === 'clear') return run('clear_login')
     // 粘贴后立即按 Enter 时预览可能仍在传输，提交前仍需按同一个地址做确认。
     if (!target) {
@@ -82,11 +77,11 @@ function Connection() {
       <header><img width="42" height="42" src="/mark.svg" alt="" />DSH Desktop</header>
       <form onSubmit={submit}>
         <h1>{clearing ? '清除本机登录' : confirm ? '确认连接' : '连接 DSH Web'}</h1>
-        {clearing ? <p>这会删除此应用保存的服务地址、所有站点的登录和本地数据。未发送的内容可能丢失。服务器上的会话和任务会保留。</p>
+        {clearing ? <p>这会关闭所有桌面标签并删除此应用保存的地址、登录和站点数据。未发送的内容可能丢失。服务器上的会话和任务会保留。</p>
           : confirm ? <>
             <p>即将连接到 <strong>{target?.origin}</strong></p>
             {target?.insecure && <p className="warning">此连接使用明文 HTTP，登录凭据和会话内容可能被读取。请确认网络和服务可信。</p>}
-            {connected && <p>当前页面将关闭，未发送的内容可能丢失。</p>}
+            {connected && <p>所有桌面标签将关闭，未发送的内容可能丢失。</p>}
           </> : <>
             <p>连接已有服务后，在 DSH 页面登录或配对设备。</p>
             <label htmlFor="address">服务地址或连接链接</label>
@@ -98,10 +93,10 @@ function Connection() {
           </>}
         {error && <div role="alert">{error}</div>}
         <footer>
-          {state?.saved && state.available && !busy && !confirm &&
+          {state.saved && !busy && !confirm &&
             <button className="text" type="button" onClick={() => setConfirm('clear')}>清除登录</button>}
           {back && busy !== 'clear' && <button type="button" onClick={cancel}>{back}</button>}
-          <button disabled={!!busy || !state?.available} className={clearing ? 'danger' : 'primary'} type="submit">
+          <button disabled={!!busy} className={clearing ? 'danger' : 'primary'} type="submit">
             {busy ? (clearing ? '清除中…' : '连接中…') : clearing ? '确认清除' :
               confirm ? '继续连接' : state?.error && address === state.address ? '重试' : '连接'}
           </button>
@@ -111,4 +106,16 @@ function Connection() {
   </main>
 }
 
-createRoot(document.querySelector('#root')).render(<Connection />)
+function Desktop() {
+  const [state, setState] = useState(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    listen('connection-state', ({ payload }) => setState(payload))
+      .then(() => invoke('status')).then(setState).catch(() => setFailed(true))
+  }, [])
+  if (failed) return <main role="alert">连接管理器未能启动，请重启应用。</main>
+  if (!state) return null
+  return state.managing ? <Connection state={state} /> : <Workspace state={state} />
+}
+
+createRoot(document.querySelector('#root')).render(<Desktop />)

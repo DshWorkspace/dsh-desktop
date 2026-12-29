@@ -1,33 +1,40 @@
-use crate::{browser, endpoint, placement};
+mod pages;
+use crate::{
+    browser, endpoint, layout, placement,
+    tabs::{Action, Tabs},
+};
+use pages::{close_page, create_page, discard_pages, display, read_theme};
+pub use pages::{metadata, owns, popup};
 use serde::Serialize;
 use std::{fs, path::PathBuf, sync::Mutex};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, State, Webview, WebviewUrl, WindowEvent,
-    menu::{MenuBuilder, SubmenuBuilder},
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WindowEvent,
     webview::{NewWindowResponse, WebviewBuilder},
     window::WindowBuilder,
 };
 use url::Url;
 
 const MANAGER: &str = "connection";
-const PAGE: &str = "workspace";
-const LOAD_ERROR: &str = "无法打开页面，请检查 DSH Web 是否已启动，以及地址是否正确。";
+pub const LOAD_ERROR: &str = "无法打开页面，请检查 DSH Web 是否已启动，以及地址是否正确。";
 
 pub struct Desktop {
     dir: PathBuf,
-    connection: Mutex<Connection>,
+    session: Mutex<Session>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Connection {
+struct Session {
     address: String,
-    connected: bool,
     saved: bool,
+    managing: bool,
     busy: Option<Operation>,
-    available: bool,
     error: Option<String>,
     ask_clear: bool,
+    tabs: Tabs,
+    bar_height: u32,
+    #[serde(skip)]
+    visible: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -37,44 +44,43 @@ enum Operation {
     Clear,
 }
 
-impl Connection {
-    fn new(saved: Option<Url>) -> Self {
+impl Session {
+    fn new(saved: Option<&Url>) -> Self {
         Self {
-            address: saved.as_ref().map_or(endpoint::DEFAULT, Url::as_str).into(),
-            connected: false,
+            address: saved.map_or(endpoint::DEFAULT, Url::as_str).into(),
             saved: saved.is_some(),
+            managing: true,
             busy: None,
-            available: true,
             error: None,
             ask_clear: false,
+            tabs: Tabs::default(),
+            bar_height: layout::BAR_HEIGHT,
+            visible: None,
         }
     }
+
+    fn display_page(&self) -> Option<u32> {
+        if self.managing {
+            return None;
+        }
+        self.tabs
+            .current()
+            .filter(|t| !t.loading && t.error.is_none())
+            .map(|t| t.id)
+    }
 }
 
-fn workspace(app: &AppHandle) -> Webview {
-    app.get_webview(PAGE).expect("主页面已初始化")
-}
-
-/// 同一窗口内只显示一张页面。进入管理页不会销毁 DSH 的输入框和插件状态。
-fn display(app: &AppHandle, manager: bool) {
-    let (front, rear) = if manager {
-        (MANAGER, PAGE)
-    } else {
-        (PAGE, MANAGER)
-    };
-    if let Some(view) = app.get_webview(rear) {
-        let _ = view.hide();
-    }
-    if let Some(view) = app.get_webview(front) {
-        let _ = view.show();
-        let _ = view.set_focus();
-    }
-    let _ = app.emit_to(MANAGER, "connection-state", status(app.state()));
+pub fn label(id: u32) -> String {
+    format!("page-{id}")
 }
 
 #[tauri::command]
-fn status(desktop: State<Desktop>) -> Connection {
-    desktop.connection.lock().unwrap().clone()
+fn status(desktop: State<Desktop>) -> Session {
+    desktop.session.lock().unwrap().clone()
+}
+
+fn notify(app: &AppHandle) {
+    let _ = app.emit_to(MANAGER, "connection-state", status(app.state()));
 }
 
 #[tauri::command]
@@ -86,10 +92,10 @@ fn inspect_address(address: String) -> Result<endpoint::Destination, &'static st
 fn connect(app: AppHandle, address: String, confirmed: bool) -> Result<(), &'static str> {
     let target = endpoint::parse(&address)?;
     let state = status(app.state());
-    if !state.available || state.busy.is_some() {
+    if state.busy.is_some() {
         return Err("正在处理连接。");
     }
-    if !confirmed && (state.connected || endpoint::destination(&target).insecure) {
+    if !confirmed && (state.tabs.active.is_some() || endpoint::destination(&target).insecure) {
         return Err("请先确认连接。");
     }
     load(&app, target);
@@ -97,51 +103,62 @@ fn connect(app: AppHandle, address: String, confirmed: bool) -> Result<(), &'sta
 }
 
 fn load(app: &AppHandle, target: Url) {
+    discard_pages(app);
     {
         let desktop = app.state::<Desktop>();
-        let mut state = desktop.connection.lock().unwrap();
+        let mut state = desktop.session.lock().unwrap();
         state.address = endpoint::home(&target).to_string();
-        state.connected = false;
         state.busy = Some(Operation::Connect);
+        state.managing = true;
         state.ask_clear = false;
         state.error = None;
     }
-    display(app, true);
-    if workspace(app).navigate(target).is_err() {
-        failed(app, LOAD_ERROR.into());
-    }
+    create_page(app, target);
 }
 
 #[tauri::command]
 fn back(app: AppHandle) {
-    let state = status(app.state());
+    let desktop = app.state::<Desktop>();
+    let mut state = desktop.session.lock().unwrap();
     if state.busy == Some(Operation::Connect) {
-        let desktop = app.state::<Desktop>();
-        desktop.connection.lock().unwrap().busy = None;
-        let _ = workspace(&app).navigate(Url::parse("about:blank").unwrap());
-        display(&app, true);
-    } else if state.connected {
-        display(&app, false);
+        state.busy = None;
+        drop(state);
+        discard_pages(&app);
+    } else {
+        if state.busy.is_some() || state.tabs.active.is_none() {
+            return;
+        }
+        state.managing = false;
+        state.ask_clear = false;
+        drop(state);
     }
+    display(&app);
 }
 
-/// 必须先卸载当前文档，避免活跃页面在清除完成前后重新写入 Cookie 和站点数据。
+/// 先关闭全部站点文档，再从同一 Profile 的本地视图等待清理完成。
 #[tauri::command]
 fn clear_login(app: AppHandle) -> Result<(), &'static str> {
     let desktop = app.state::<Desktop>();
     {
-        let mut state = desktop.connection.lock().unwrap();
-        if !state.available || state.busy.is_some() {
+        let mut state = desktop.session.lock().unwrap();
+        if state.busy.is_some() {
             return Err("正在处理连接。");
         }
-        state.connected = false;
         state.busy = Some(Operation::Clear);
+        state.managing = true;
         state.error = None;
         state.ask_clear = true;
     }
-    display(&app, true);
-    if workspace(&app)
-        .navigate(Url::parse("about:blank").unwrap())
+    discard_pages(&app);
+    display(&app);
+    let handle = app.clone();
+    let shell = app.get_webview(MANAGER).unwrap();
+    if shell
+        .with_webview(move |view| {
+            if browser::clear_data(&handle, view).is_err() {
+                cleared(&handle, false);
+            }
+        })
         .is_err()
     {
         cleared(&app, false);
@@ -152,85 +169,101 @@ fn clear_login(app: AppHandle) -> Result<(), &'static str> {
 pub fn cleared(app: &AppHandle, success: bool) {
     let desktop = app.state::<Desktop>();
     let path = desktop.dir.join("connection.txt");
+    let mut state = desktop.session.lock().unwrap();
     if success && (!path.exists() || fs::remove_file(path).is_ok()) {
-        *desktop.connection.lock().unwrap() = Connection::new(None);
-        display(app, true);
+        state.saved = false;
+        state.address = endpoint::DEFAULT.into();
     } else {
-        failed(app, "清除未完成，请重试。".into());
-    }
-}
-
-pub fn allow_blank(app: &AppHandle) -> bool {
-    let state = status(app.state());
-    !state.connected && state.busy != Some(Operation::Connect)
-}
-
-pub fn clearing(app: &AppHandle) -> bool {
-    status(app.state()).busy == Some(Operation::Clear)
-}
-
-pub fn owns(app: &AppHandle, url: &Url) -> bool {
-    let state = status(app.state());
-    (state.connected || state.busy == Some(Operation::Connect))
-        && endpoint::web_url(url)
-        && Url::parse(&state.address).is_ok_and(|entry| entry.origin() == url.origin())
-}
-
-pub fn failed(app: &AppHandle, message: String) {
-    {
-        let desktop = app.state::<Desktop>();
-        let mut state = desktop.connection.lock().unwrap();
-        state.busy = None;
-        state.connected = false;
-        state.ask_clear = false;
-        state.error = Some(message);
-    }
-    display(app, true);
-}
-
-/// WebView2 对 401 也可能报告失败，但 DSH 在该响应中直接提供登录与配对 UI。
-pub fn completed(app: &AppHandle, success: bool, code: i32) {
-    if code != 401 && (!success || code >= 400) {
-        let error = if code >= 400 {
-            format!("服务返回 HTTP {code}，请检查地址后重试。")
-        } else {
-            LOAD_ERROR.into()
-        };
-        failed(app, error);
-        return;
-    }
-    let desktop = app.state::<Desktop>();
-    let mut state = desktop.connection.lock().unwrap();
-    if state.busy != Some(Operation::Connect) {
-        return;
+        state.error = Some("清除未完成，请重试。".into());
     }
     state.busy = None;
-    state.connected = true;
-    let saved = fs::write(desktop.dir.join("connection.txt"), &state.address);
-    state.saved |= saved.is_ok();
-    if saved.is_err() {
-        state.error = Some("无法保存地址，当前连接仍然可用。".into());
-    }
+    state.ask_clear = false;
     drop(state);
-    display(app, saved.is_err());
+    display(app);
 }
 
-fn menu_action(app: &AppHandle, item: &str) {
+/// 只有连接管理器发起的首个页面可更新磁盘入口。401 的正文是 DSH 自带的设备配对页。
+pub fn completed(app: &AppHandle, id: u32, error: Option<String>) {
+    let desktop = app.state::<Desktop>();
+    let mut state = desktop.session.lock().unwrap();
+    let Some(tab) = state.tabs.get_mut(id) else {
+        return;
+    };
+    tab.loading = false;
+    tab.error = error.clone();
+    if state.busy == Some(Operation::Connect) {
+        state.busy = None;
+        if let Some(message) = error {
+            state.error = Some(message);
+            drop(state);
+            // 离开 WebView2 回调后释放页面。
+            discard_pages(app);
+            display(app);
+            return;
+        }
+        if fs::write(desktop.dir.join("connection.txt"), &state.address).is_ok() {
+            state.saved = true;
+            state.managing = false;
+        } else {
+            state.error = Some("无法保存地址，当前连接仍然可用。".into());
+        }
+    }
+    drop(state);
+    display(app);
+}
+
+#[tauri::command]
+pub fn tab_action(app: AppHandle, action: Action) {
     let desktop = app.state::<Desktop>();
     let state = status(app.state());
-    match item {
-        "exit" => {
+    if state.managing {
+        return;
+    }
+    let Some(current) = state.tabs.current() else {
+        return;
+    };
+    let id = current.id;
+    match action {
+        Action::New => {
+            // 新标签只复制当前模式，服务路径取自连接入口，避免重开预览等临时子路由。
+            if let Ok(mut target) = Url::parse(&state.address) {
+                target.set_query(current.entry.query());
+                create_page(&app, target);
+            }
+        }
+        Action::Close { id } => close_page(&app, id),
+        Action::CloseCurrent => close_page(&app, id),
+        Action::Move { id, index } => {
+            desktop.session.lock().unwrap().tabs.reorder(id, index);
+            notify(&app);
+        }
+        Action::Refresh if current.error.is_some() => pages::retry(&app, id, current.entry.clone()),
+        Action::Refresh => {
+            if let Some(view) = app.get_webview(&label(id)) {
+                let _ = view.reload();
+            }
+        }
+        Action::Manage | Action::Clear => {
+            let mut session = desktop.session.lock().unwrap();
+            session.managing = true;
+            session.ask_clear = action == Action::Clear;
+            session.error = None;
+            drop(session);
+            display(&app);
+        }
+        Action::Exit => {
             let _ = app.get_window("main").unwrap().close();
         }
-        "manage" | "clear" if state.available && state.busy.is_none() => {
-            desktop.connection.lock().unwrap().ask_clear = item == "clear";
-            display(app, true);
+        Action::Theme => read_theme(&app, id),
+        Action::Focus => {
+            if let Some(view) = app.get_webview(&label(id)) {
+                let _ = view.set_focus();
+            }
         }
-        "refresh" if state.connected => {
-            display(app, false);
-            let _ = workspace(app).reload();
+        other => {
+            desktop.session.lock().unwrap().tabs.select(other);
+            display(&app);
         }
-        _ => {}
     }
 }
 
@@ -245,41 +278,18 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .map(|url| endpoint::home(&url));
     app.manage(Desktop {
         dir: dir.clone(),
-        connection: Mutex::new(Connection::new(saved.clone())),
+        session: Mutex::new(Session::new(saved.as_ref())),
     });
-
-    let menu = SubmenuBuilder::new(app, "连接")
-        .text("manage", "管理连接…")
-        .text("refresh", "刷新页面")
-        .separator()
-        .text("clear", "清除登录…")
-        .separator()
-        .text("exit", "退出")
-        .build()?;
     let window = WindowBuilder::new(app, "main")
         .title("DSH Desktop")
         .inner_size(1180., 800.)
         .min_inner_size(480., 460.)
         .center()
         .visible(false)
-        .menu(MenuBuilder::new(app).item(&menu).build()?)
         .build()?;
-    let origin = PhysicalPosition::new(0, 0);
-    let size = window.inner_size()?;
-    let profile = dir.join("webview");
-    // 在 setup 内创建两个子视图，避免在 WebView2 的导航回调里同步创建新控件。
-    let page = window.add_child(
-        WebviewBuilder::new(PAGE, WebviewUrl::External(Url::parse("about:blank")?))
-            .auto_resize()
-            .data_directory(profile.clone())
-            .disable_drag_drop_handler(),
-        origin,
-        size,
-    )?;
-    page.hide()?;
-    window.add_child(
+    let shell = window.add_child(
         WebviewBuilder::new(MANAGER, WebviewUrl::App("index.html".into()))
-            .data_directory(profile)
+            .data_directory(dir.join("webview"))
             .auto_resize()
             .on_navigation(|url| {
                 url.scheme() == "http"
@@ -287,34 +297,22 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     && url.port().is_none()
             })
             .on_new_window(|_, _| NewWindowResponse::Deny),
-        origin,
-        size,
+        PhysicalPosition::new(0, 0),
+        window.inner_size()?,
     )?;
     let handle = app.handle().clone();
-    page.with_webview(move |view| {
-        if browser::install(&handle, view).is_err() {
-            // 未安装导航边界时不能继续接受 URL。
-            handle
-                .state::<Desktop>()
-                .connection
-                .lock()
-                .unwrap()
-                .available = false;
-            failed(
-                &handle,
-                "无法初始化浏览器组件，请更新 WebView2 并重启应用。".into(),
-            );
-        } else if let Some(url) = saved {
-            load(&handle, url);
-        }
+    shell.with_webview(move |platform| {
+        let _ = browser::install_shell(&handle, platform);
     })?;
     placement::restore(&window, &dir.join("window.json"))?;
+    if let Some(url) = saved {
+        load(app.handle(), url);
+    }
     Ok(())
 }
 
 pub fn run() {
     let mut context = tauri::generate_context!();
-    // 隔离验证使用独立的单实例标识和数据目录，不把启动请求转给日常窗口。
     if std::env::var_os("DSH_DESKTOP_TEST_DIR").is_some() {
         context.config_mut().identifier.push_str(".test");
     }
@@ -330,13 +328,26 @@ pub fn run() {
             inspect_address,
             connect,
             back,
-            clear_login
+            clear_login,
+            tab_action,
+            layout::menu_region
         ])
         .setup(setup)
-        .on_menu_event(|app, event| menu_action(app, event.id().as_ref()))
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
-                placement::save(window, &window.state::<Desktop>().dir.join("window.json"));
+            let desktop = window.state::<Desktop>();
+            match event {
+                WindowEvent::CloseRequested { .. } => {
+                    placement::save(window, &desktop.dir.join("window.json"))
+                }
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    let visible = desktop.session.lock().unwrap().visible;
+                    if let Some(id) = visible
+                        && let Some(view) = window.get_webview(&label(id))
+                    {
+                        let _ = layout::fit(window, &view);
+                    }
+                }
+                _ => {}
             }
         })
         .run(context)
