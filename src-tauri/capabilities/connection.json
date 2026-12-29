@@ -1,0 +1,9 @@
+{
+  "identifier": "connection",
+  "description": "只有内置连接页可以管理地址和清除登录",
+  "webviews": ["connection"],
+  "permissions": [
+    "allow-status", "allow-inspect-address", "allow-connect", "allow-back",
+    "allow-clear-login", "core:event:allow-listen", "core:event:allow-unlisten"
+  ]
+}

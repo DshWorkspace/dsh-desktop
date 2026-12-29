@@ -1,0 +1,25 @@
+[package]
+name = "dsh-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.12.7", features = ["unstable"] }
+tauri-plugin-single-instance = "=2.5.5"
+url = "2.5"
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+tauri-build = "=2.7.6"
+
+[profile.release]
+strip = true
