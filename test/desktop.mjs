@@ -104,11 +104,19 @@ async function visible(view) {
 }
 
 async function mock() {
+  let cacheHits = 0
   const host = createServer((req, res) => {
     if (req.url === '/pending') return
     if (req.url === '/error') return res.writeHead(503).end()
+    if (req.url === '/cached.js') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600, immutable',
+      })
+      return res.end(`window.__cacheVer = ${++cacheHits};`)
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end('<title>服务测试 — DeepSeek Harness</title><style>body{background:#f8f8f8;min-height:2500px}textarea{height:48px}</style><textarea></textarea><a href="/next">next</a><a href="/popup" target="_blank">popup</a><iframe srcdoc="<b>预览</b>"></iframe>')
+    res.end('<title>服务测试 — DeepSeek Harness</title><script src="/cached.js"></script><style>body{background:#f8f8f8;min-height:2500px}textarea{height:48px}</style><textarea></textarea><a href="/next">next</a><a href="/popup" target="_blank">popup</a><iframe srcdoc="<b>预览</b>"></iframe>')
   })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
@@ -118,6 +126,16 @@ async function mock() {
   assert.equal(await address.inputValue(), 'http://127.0.0.1:3080/')
   await visible(manager)
   await delay(200)
+  // 连接页仅输入框保留原生右键编辑菜单，非输入区屏蔽默认菜单。
+  const connContext = await manager.evaluate(() => {
+    const fire = selector => {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      document.querySelector(selector).dispatchEvent(ev)
+      return ev.defaultPrevented
+    }
+    return { input: fire('#address'), heading: fire('h1') }
+  })
+  assert.deepEqual(connContext, { input: false, heading: true })
   native('capture', '.runtime/connection.png')
   await manager.locator('section').screenshot({path:'.runtime/form.png'})
   console.log('连接页已就绪')
@@ -163,8 +181,23 @@ async function mock() {
   await page.locator('textarea').fill('刷新')
   await menu('刷新当前页')
   await until(async () => await page.locator('textarea').inputValue() === '', '刷新会话页')
+  // 壳视图误重载必须被拦截并转发到当前服务页，壳自身不重新加载。
+  await manager.evaluate(() => { window.__shellAlive = 'ok' })
+  await page.locator('textarea').fill('拦截壳重载')
+  await manager.evaluate(() => location.reload())
+  await until(async () => await page.locator('textarea').inputValue().catch(() => null) === '', '壳重载转发到服务页')
+  assert.equal(await manager.evaluate(() => window.__shellAlive), 'ok')
+  // 强制刷新必须绕过 immutable 缓存重新拉取资源。
+  const beforeVer = await page.evaluate(() => window.__cacheVer)
+  assert(beforeVer >= 1)
+  await page.locator('textarea').fill('普通刷新保留缓存')
+  await menu('刷新当前页')
+  await until(async () => await page.locator('textarea').inputValue().catch(() => null) === '', '普通刷新完成')
+  assert.equal(await page.evaluate(() => window.__cacheVer), beforeVer)
+  await manager.evaluate(() => window.__TAURI_INTERNALS__.invoke('tab_action', { action: { type: 'refresh', force: true } }))
+  await until(async () => await page.evaluate(() => window.__cacheVer).catch(() => 0) > beforeVer, '强制刷新绕过缓存')
   await page.evaluate(() => { localStorage.setItem('test', 'ok'); document.cookie = 'test=ok; Max-Age=600; path=/' })
-  console.log('真实网页、入口脱敏与取消管理通过')
+  console.log('真实网页、入口脱敏、壳重载拦截、强制刷新与取消管理通过')
   native('resize')
   native('maximize')
   const placement = JSON.parse(native('placement'))

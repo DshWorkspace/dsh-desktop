@@ -3,7 +3,9 @@ import ctypes
 import json
 import os
 import sys
+import time
 
+import win32api as api
 import win32con as con
 import win32gui as gui
 import win32process as process
@@ -53,5 +55,27 @@ elif action == "capture":
         memory.DeleteDC()
         dc.DeleteDC()
         gui.ReleaseDC(window, hdc)
+elif action == "popup-click":
+    ratio = float(sys.argv[3])
+    popups = []
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline and not popups:
+        def find_popup(hwnd, _):
+            if gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) == "Chrome_WidgetWin_1":
+                rect = gui.GetWindowRect(hwnd)
+                if 80 < rect[2] - rect[0] < 400 and 80 < rect[3] - rect[1] < 400:
+                    popups.append((hwnd, rect))
+            return True
+        gui.EnumWindows(find_popup, None)
+        if not popups:
+            time.sleep(0.05)
+    assert popups, "未找到标签原生右键菜单"
+    hwnd, rect = popups[0]
+    pos = api.MAKELONG((rect[2] - rect[0]) // 2, int((rect[3] - rect[1]) * ratio))
+    gui.PostMessage(hwnd, con.WM_MOUSEMOVE, 0, pos)
+    time.sleep(0.05)
+    gui.PostMessage(hwnd, con.WM_LBUTTONDOWN, con.MK_LBUTTON, pos)
+    time.sleep(0.05)
+    gui.PostMessage(hwnd, con.WM_LBUTTONUP, 0, pos)
 else:
     raise ValueError(action)

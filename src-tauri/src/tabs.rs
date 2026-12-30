@@ -43,7 +43,12 @@ pub enum Action {
     Next,
     Previous,
     Number { digit: usize },
-    Refresh,
+    Refresh {
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default)]
+        force: bool,
+    },
     Manage,
     Clear,
     Exit,
@@ -70,13 +75,21 @@ impl Tabs {
         id
     }
 
-    /// 保持失败标签的位置，给新控件分配新编号，旧控件的迟到通知会被丢弃。
+    /// 保持失败标签的位置与当前选中状态，给新控件分配新编号，旧控件的迟到通知会被丢弃。
     pub fn replace(&mut self, id: u32, target: &Url) -> Option<u32> {
         let index = self.index(id)?;
+        let active = self.active;
         self.items.remove(index);
         let next = self.open(target);
         self.reorder(next, index);
+        if active != Some(id) {
+            self.active = active;
+        }
         Some(next)
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Tab> {
+        self.items.iter().find(|t| t.id == id)
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Tab> {
@@ -143,15 +156,31 @@ impl Tabs {
 
 /// 保留 Ctrl+Shift+T、Ctrl+Shift+W 等其他组合给网页，AltGr 也不能触发桌面操作。
 pub fn shortcut(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Action> {
-    if !ctrl || alt {
+    if alt {
         return None;
     }
-    match (key, shift) {
-        (0x09, false) => Some(Action::Next),
-        (0x09, true) => Some(Action::Previous),
-        (0x54, false) => Some(Action::New),
-        (0x57, false) => Some(Action::CloseCurrent),
-        (0x31..=0x39, false) => Some(Action::Number {
+    match (key, ctrl, shift) {
+        (0x74, false, false) => Some(Action::Refresh {
+            id: None,
+            force: false,
+        }),
+        (0x74, true, false) | (0x74, false, true) => Some(Action::Refresh {
+            id: None,
+            force: true,
+        }),
+        (0x52, true, false) => Some(Action::Refresh {
+            id: None,
+            force: false,
+        }),
+        (0x52, true, true) => Some(Action::Refresh {
+            id: None,
+            force: true,
+        }),
+        (0x09, true, false) => Some(Action::Next),
+        (0x09, true, true) => Some(Action::Previous),
+        (0x54, true, false) => Some(Action::New),
+        (0x57, true, false) => Some(Action::CloseCurrent),
+        (0x31..=0x39, true, false) => Some(Action::Number {
             digit: (key - 0x30) as usize,
         }),
         _ => None,
@@ -219,6 +248,14 @@ mod tests {
             tabs.items.iter().map(|t| t.id).collect::<Vec<_>>(),
             [a, next, c]
         );
+        // 重试后台失败页不能抢走当前活动标签。
+        let next_a = tabs.replace(a, &url).unwrap();
+        assert_ne!(a, next_a);
+        assert_eq!(tabs.active, Some(next));
+        assert_eq!(
+            tabs.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [next_a, next, c]
+        );
     }
 
     #[test]
@@ -245,5 +282,57 @@ mod tests {
         assert_eq!(shortcut(0x54, true, true, false), None);
         assert_eq!(shortcut(0x57, true, false, true), None);
         assert_eq!(shortcut(9, false, true, false), None);
+        assert_eq!(
+            shortcut(0x74, false, false, false),
+            Some(Action::Refresh {
+                id: None,
+                force: false
+            })
+        );
+        assert_eq!(
+            shortcut(0x74, true, false, false),
+            Some(Action::Refresh {
+                id: None,
+                force: true
+            })
+        );
+        assert_eq!(
+            shortcut(0x74, false, true, false),
+            Some(Action::Refresh {
+                id: None,
+                force: true
+            })
+        );
+        assert_eq!(
+            shortcut(0x52, true, false, false),
+            Some(Action::Refresh {
+                id: None,
+                force: false
+            })
+        );
+        assert_eq!(
+            shortcut(0x52, true, true, false),
+            Some(Action::Refresh {
+                id: None,
+                force: true
+            })
+        );
+        assert_eq!(shortcut(0x74, false, false, true), None);
+        assert_eq!(shortcut(0x52, false, false, false), None);
+        assert_eq!(shortcut(0x52, true, false, true), None);
+        assert_eq!(
+            serde_json::from_str::<Action>(r#"{"type":"refresh"}"#).unwrap(),
+            Action::Refresh {
+                id: None,
+                force: false
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<Action>(r#"{"type":"refresh","id":3,"force":true}"#).unwrap(),
+            Action::Refresh {
+                id: Some(3),
+                force: true
+            }
+        );
     }
 }

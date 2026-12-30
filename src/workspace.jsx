@@ -140,7 +140,8 @@ function TabList({ tabs, active }) {
     onWheel={event => { if (!event.ctrlKey && !event.deltaX) strip.current.scrollLeft += event.deltaY }}>
     {tabs.map((tab, index) => {
       const { icon, text, title } = label(tab)
-      return <div key={tab.id} className="tab-container" data-marker={marker === index ? 'before'
+      return <div key={tab.id} className="tab-container" data-tab-id={tab.id}
+        data-marker={marker === index ? 'before'
         : marker === tabs.length && index === marker - 1 ? 'after' : undefined}
         onAuxClick={e => { if (e.button === 1) act('close', { id: tab.id }) }}
         onMouseDown={e => { if (e.button === 1) e.preventDefault() }}>
@@ -177,8 +178,18 @@ export function Workspace({ state: { tabs, barHeight } }) {
     const timer = setInterval(() => { if (!document.hidden) act('appearance') }, 2000)
     return () => clearInterval(timer)
   }, [])
+  function contextMenu(event) {
+    const target = event.target.closest('[data-tab-id]')
+    if (target) {
+      globalThis.__contextTab = Number(target.dataset.tabId)
+    } else {
+      globalThis.__contextTab = null
+      event.preventDefault()
+    }
+  }
   return <div className="workspace" style={{ '--bar-height': barHeight + 'px' }}
-    data-scheme={tab.dark === null ? undefined : tab.dark ? 'dark' : 'light'}>
+    data-scheme={tab.dark === null ? undefined : tab.dark ? 'dark' : 'light'}
+    onContextMenu={contextMenu}>
     <nav className="tab-bar" aria-label="桌面" onPointerEnter={() => act('appearance')}>
       <TabList tabs={tabs.items} active={tabs.active} />
       <button className="tool" title="新建标签页 (Ctrl+T)" aria-label="新建标签页" onClick={() => act('new')}>

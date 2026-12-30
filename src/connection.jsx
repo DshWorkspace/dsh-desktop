@@ -72,7 +72,8 @@ function Connection({ state }) {
 
   const clearing = confirm === 'clear' || busy === 'clear'
   const back = confirm ? '取消' : busy === 'connect' ? '停止连接' : connected ? '返回会话' : null
-  return <main onKeyDown={event => { if (event.key === 'Escape') cancel() }}>
+  return <main onKeyDown={event => { if (event.key === 'Escape') cancel() }}
+    onContextMenu={event => { if (!event.target.closest('input, textarea')) event.preventDefault() }}>
     <section>
       <header><img width="42" height="42" src="/mark.svg" alt="" />DSH Desktop</header>
       <form onSubmit={submit}>

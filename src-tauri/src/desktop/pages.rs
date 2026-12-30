@@ -165,6 +165,28 @@ pub(super) fn retry(app: &AppHandle, id: u32, target: Url) {
     }
 }
 
+/// 正常刷新沿用 WebView2 Reload；强制刷新走 DevTools 协议忽略缓存，失败时退回普通刷新。
+pub(super) fn reload(app: &AppHandle, id: u32, force: bool) {
+    let Some(view) = app.get_webview(&label(id)) else {
+        return;
+    };
+    if !force {
+        let _ = view.reload();
+        return;
+    }
+    let fallback = view.clone();
+    if view
+        .with_webview(move |platform| {
+            if browser::force_reload(platform).is_err() {
+                let _ = fallback.reload();
+            }
+        })
+        .is_err()
+    {
+        let _ = view.reload();
+    }
+}
+
 fn attach(app: &AppHandle, id: u32, target: Url) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {

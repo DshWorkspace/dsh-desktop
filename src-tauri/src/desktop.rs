@@ -74,6 +74,12 @@ pub fn label(id: u32) -> String {
     format!("page-{id}")
 }
 
+pub fn has_tab(app: &AppHandle, id: u32) -> bool {
+    let desktop = app.state::<Desktop>();
+    let state = desktop.session.lock().unwrap();
+    !state.managing && state.tabs.get(id).is_some()
+}
+
 #[tauri::command]
 fn status(desktop: State<Desktop>) -> Session {
     desktop.session.lock().unwrap().clone()
@@ -237,10 +243,13 @@ pub fn tab_action(app: AppHandle, action: Action) {
             desktop.session.lock().unwrap().tabs.reorder(id, index);
             notify(&app);
         }
-        Action::Refresh if current.error.is_some() => pages::retry(&app, id, current.entry.clone()),
-        Action::Refresh => {
-            if let Some(view) = app.get_webview(&label(id)) {
-                let _ = view.reload();
+        Action::Refresh { id: target, force } => {
+            if let Some(tab) = state.tabs.get(target.unwrap_or(id)) {
+                if tab.error.is_some() {
+                    pages::retry(&app, tab.id, tab.entry.clone());
+                } else {
+                    pages::reload(&app, tab.id, force);
+                }
             }
         }
         Action::Manage | Action::Clear => {

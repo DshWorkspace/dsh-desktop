@@ -120,7 +120,38 @@ export async function verifyTabs(manager, first, pages, activePage, native, unti
   await tabs.nth(1).click()
   await until(() => second.evaluate(() => !document.hidden), '未切回第二页')
   assert.equal(await second.locator('textarea').inputValue(), '另一个草稿')
-  console.log('阅读位置与输入回切通过')
+  // 工作区仅标签项允许弹出标签菜单并记录目标标签，空白区拦截浏览器默认菜单。
+  const wsContext = await manager.evaluate(() => {
+    const fire = node => {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      node.dispatchEvent(ev)
+      return { prevented: ev.defaultPrevented, tab: globalThis.__contextTab ?? null }
+    }
+    const firstTab = document.querySelector('.tab-container')
+    const tool = document.querySelector('button.tool')
+    const expected = Number(firstTab.dataset.tabId)
+    return {
+      expected,
+      tab: fire(firstTab.querySelector('[role=tab]')),
+      tool: fire(tool),
+    }
+  })
+  assert.equal(wsContext.tab.prevented, false)
+  assert.equal(wsContext.tab.tab, wsContext.expected)
+  assert.equal(wsContext.tool.prevented, true)
+  assert.equal(wsContext.tool.tab, null)
+  // 后台标签通过真实原生右键菜单触发「强制刷新」，不抢占当前活动页。
+  const bgBefore = await first.evaluate(() => window.__cacheVer)
+  const rightClick = tabs.first().click({ button: 'right' })
+  await delay(250)
+  native('popup-click', '0.40')
+  await rightClick
+  await until(async () => await first.evaluate(() => window.__cacheVer).catch(() => 0) > bgBefore, '后台标签强制刷新')
+  assert.equal(await second.evaluate(() => !document.hidden), true)
+  assert.equal(await second.locator('textarea').inputValue(), '另一个草稿')
+  assert.equal(await first.locator('textarea').inputValue(), '')
+  await first.locator('textarea').fill('未发送草稿')
+  console.log('阅读位置、输入回切、原生标签右键菜单与后台强制刷新通过')
   const start = await tabs.nth(1).boundingBox()
   const end = await tabs.nth(0).boundingBox()
   await manager.mouse.move(start.x + 18, start.y + 14)

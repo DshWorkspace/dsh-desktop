@@ -1,14 +1,20 @@
-use crate::{desktop, endpoint, tabs};
+use crate::{
+    desktop, endpoint,
+    tabs::{self, Action},
+};
 use std::{cell::Cell, ptr, rc::Rc};
 use tauri::{AppHandle, webview::PlatformWebview};
 use url::Url;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, ClearBrowsingDataCompletedHandler,
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    ClearBrowsingDataCompletedHandler, ContextMenuRequestedEventHandler,
+    CustomItemSelectedEventHandler, ExecuteScriptCompletedHandler,
     LaunchingExternalUriSchemeEventHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    take_pwstr,
 };
-use windows_core::{BOOL, Interface, PWSTR, Result, w};
+use windows_core::{BOOL, Interface, PCWSTR, PWSTR, Result, w};
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
 /// 只把用户触发的网页链接交给系统。重定向、脚本弹窗及自定义协议不能启动外部程序。
@@ -42,6 +48,17 @@ pub fn clear_data(app: &AppHandle, view: PlatformWebview) -> Result<()> {
                     Ok(())
                 },
             )))
+    }
+}
+
+pub fn force_reload(view: PlatformWebview) -> Result<()> {
+    let core = unsafe { view.controller().CoreWebView2()? };
+    unsafe {
+        core.CallDevToolsProtocolMethod(
+            w!("Page.reload"),
+            w!(r#"{"ignoreCache":true}"#),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )
     }
 }
 
@@ -206,6 +223,25 @@ pub fn install(handle: &AppHandle, tab: u32, view: PlatformWebview) -> Result<()
             &mut token,
         )?;
     }
+
+    // 主文档渲染进程崩溃后切到错误态，允许用户重试并重建新 WebView2 控件。
+    let app = handle.clone();
+    unsafe {
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                    defer(app.clone(), move |app| {
+                        desktop::completed(&app, tab, Some("页面进程已意外退出，请重试。".into()))
+                    });
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
     Ok(())
 }
 
@@ -216,13 +252,173 @@ fn defer(app: AppHandle, f: impl FnOnce(AppHandle) + Send + 'static) {
     });
 }
 
+fn menu_command(
+    env: &ICoreWebView2Environment9,
+    label: PCWSTR,
+    app: AppHandle,
+    action: impl Fn() -> Action + 'static,
+) -> Result<ICoreWebView2ContextMenuItem> {
+    let item = unsafe {
+        env.CreateContextMenuItem(label, None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?
+    };
+    let mut token = 0;
+    unsafe {
+        item.add_CustomItemSelected(
+            &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                let next = action();
+                defer(app.clone(), move |app| desktop::tab_action(app, next));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(item)
+}
+
+fn populate_tab_menu(
+    app: &AppHandle,
+    core: &ICoreWebView2,
+    args: &ICoreWebView2ContextMenuRequestedEventArgs,
+    id: u32,
+) -> Result<()> {
+    let items = unsafe { args.MenuItems()? };
+    let mut count = 0;
+    unsafe { items.Count(&mut count)? };
+    for index in (0..count).rev() {
+        unsafe { items.RemoveValueAtIndex(index)? };
+    }
+    let env = unsafe {
+        core.cast::<ICoreWebView2_2>()?
+            .Environment()?
+            .cast::<ICoreWebView2Environment9>()?
+    };
+    let entries = [
+        menu_command(&env, w!("刷新"), app.clone(), move || Action::Refresh {
+            id: Some(id),
+            force: false,
+        })?,
+        menu_command(&env, w!("强制刷新"), app.clone(), move || Action::Refresh {
+            id: Some(id),
+            force: true,
+        })?,
+        unsafe {
+            env.CreateContextMenuItem(w!(""), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)?
+        },
+        menu_command(&env, w!("关闭标签"), app.clone(), move || Action::Close {
+            id,
+        })?,
+    ];
+    for (index, item) in entries.iter().enumerate() {
+        unsafe { items.InsertValueAtIndex(index as u32, item)? };
+    }
+    Ok(())
+}
+
 pub fn install_shell(app: &AppHandle, view: PlatformWebview) -> Result<()> {
     // 工具栏高度匹配窗口 DPI，网页缩放只影响服务视图。
+    let core = unsafe { view.controller().CoreWebView2()? };
     unsafe {
-        view.controller()
-            .CoreWebView2()?
-            .Settings()?
-            .SetIsZoomControlEnabled(false)?;
+        core.Settings()?.SetIsZoomControlEnabled(false)?;
+    }
+    let mut token = 0;
+    let recovering = Rc::new(Cell::new(false));
+
+    // 阻止本地控制视图被误重载；仅放行崩溃自愈触发的重载，其余重载转发到当前服务页。
+    let allow_reload = recovering.clone();
+    let handle = app.clone();
+    unsafe {
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                if let Ok(args3) = args.cast::<ICoreWebView2NavigationStartingEventArgs3>() {
+                    let mut kind = COREWEBVIEW2_NAVIGATION_KIND::default();
+                    args3.NavigationKind(&mut kind)?;
+                    if kind == COREWEBVIEW2_NAVIGATION_KIND_RELOAD && !allow_reload.replace(false) {
+                        args.SetCancel(true)?;
+                        defer(handle.clone(), |app| {
+                            desktop::tab_action(
+                                app,
+                                Action::Refresh {
+                                    id: None,
+                                    force: false,
+                                },
+                            )
+                        });
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+
+    // 本地控制视图渲染进程异常退出或无响应时自动重载，重新从后端恢复标签栏状态。
+    let crash_flag = recovering.clone();
+    unsafe {
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                if matches!(
+                    kind,
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                        | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                ) && let Some(core) = sender
+                {
+                    crash_flag.set(true);
+                    let _ = core.Reload();
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+
+    // 接管本地视图原生右键菜单：输入框保留编辑菜单，标签页展示专属菜单，其余区域屏蔽。
+    let handle = app.clone();
+    unsafe {
+        core.cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(core), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let target = args.ContextMenuTarget()?;
+                let mut editable = BOOL::default();
+                target.IsEditable(&mut editable)?;
+                if editable.as_bool() {
+                    return Ok(());
+                }
+                let deferral = args.GetDeferral()?;
+                let app = handle.clone();
+                let menu_core = core.clone();
+                let menu_args = args.clone();
+                let menu_deferral = deferral.clone();
+                let started = core.ExecuteScript(
+                    w!("(() => { const id = globalThis.__contextTab; globalThis.__contextTab = null; return id ?? null })()"),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |result, value| {
+                        let tab = result
+                            .ok()
+                            .and_then(|()| serde_json::from_str::<Option<u32>>(&value).ok().flatten())
+                            .filter(|&id| desktop::has_tab(&app, id));
+                        let ok = tab.is_some_and(|id| {
+                            populate_tab_menu(&app, &menu_core, &menu_args, id).is_ok()
+                        });
+                        if !ok {
+                            let _ = menu_args.SetHandled(true);
+                        }
+                        let _ = menu_deferral.Complete();
+                        Ok(())
+                    })),
+                );
+                if started.is_err() {
+                    let _ = args.SetHandled(true);
+                    let _ = deferral.Complete();
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
     }
     accelerators(app, &view)
 }
