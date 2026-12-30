@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "package:win": "npm run build && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package.ps1",
+    "package:win": "dsh-build-info capture .runtime/build-start && npm run build && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package.ps1 -BuildStarted",
     "test": "npm run package:win -- -StageOnly && node test/integration.mjs --stage"
   },
   "dependencies": {
@@ -13,6 +13,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "dsh-plugin-tools": "https://codeload.github.com/DshWorkspace/dsh-plugin-tools/tar.gz/4a8c79deb214402415ee06561d70ec5160c17121",
     "playwright-core": "1.64.1",
     "vite": "8.3.5"
   }
