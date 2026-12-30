@@ -14,7 +14,7 @@ const exe = resolve(process.argv.includes('--stage') ? 'src-tauri/target/x86_64-
 assert.match(process.argv[2], /^desktop-[A-Za-z0-9]{6}$/)
 const data = resolve('.runtime', process.argv[2])
 const entry = join(data, 'connection.txt')
-let client, browser, page, manager
+let client, browser, page, manager, debugUrl
 
 function native(action, ...args) {
   assert.equal(client.exitCode, null)
@@ -45,6 +45,7 @@ async function open() {
   }
   client = spawn(exe, [], { env, stdio: 'inherit' })
   const url = 'http://127.0.0.1:' + debug
+  debugUrl = url
   await until(async () => {
     assert.equal(client.exitCode, null, '应用意外退出')
     const pages = await fetch(url + '/json/list').then(r => r.json()).catch(() => [])
@@ -196,6 +197,44 @@ async function mock() {
   assert.equal(await page.evaluate(() => window.__cacheVer), beforeVer)
   await manager.evaluate(() => window.__TAURI_INTERNALS__.invoke('tab_action', { action: { type: 'refresh', force: true } }))
   await until(async () => await page.evaluate(() => window.__cacheVer).catch(() => 0) > beforeVer, '强制刷新绕过缓存')
+  // 验证服务页渲染进程崩溃后转入错误态，点击重试重建新视图并恢复可用。
+  const pageCdp = await page.context().newCDPSession(page)
+  pageCdp.send('Page.crash').catch(() => {})
+  await manager.getByText(/页面进程已意外退出/).waitFor()
+  await manager.getByRole('button', { name: '重试' }).click()
+  await until(() => page.isClosed(), '崩溃重试后释放旧视图')
+  page = await activePage()
+  await page.waitForSelector('textarea')
+  console.log('服务页渲染进程崩溃重试通过')
+  // 验证本地控制视图渲染进程崩溃后自动重载恢复，且不影响前景服务页的未发送草稿。
+  await page.locator('textarea').fill('壳崩溃保留草稿')
+  await manager.evaluate(() => { window.__beforeShellCrash = 'alive' })
+  const shellCdp = await manager.context().newCDPSession(manager)
+  shellCdp.send('Page.crash').catch(() => {})
+  // Playwright 会将触发过 Page.crash 的 Page 实例永久标记为 crashed，需重新建立 CDP 会话读取重载后的目标。
+  await until(async () => {
+    const fresh = await chromium.connectOverCDP(debugUrl, { noDefaults: true }).catch(() => null)
+    if (!fresh) return false
+    const views = fresh.contexts().flatMap(c => c.pages())
+    const shell = views.find(p => p.url().includes('tauri.localhost'))
+    const ok = shell && await shell.evaluate(() =>
+      window.__beforeShellCrash === undefined && document.querySelectorAll('[role=tab]').length === 1
+    ).catch(() => false)
+    if (!ok) {
+      await fresh.close().catch(() => {})
+      return false
+    }
+    const old = browser
+    browser = fresh
+    manager = shell
+    manager.setDefaultTimeout(6000)
+    page = await activePage()
+    await old.close().catch(() => {})
+    return true
+  }, '本地控制视图崩溃自动重载恢复')
+  assert.equal(await page.locator('textarea').inputValue(), '壳崩溃保留草稿')
+  assert.equal(await page.evaluate(() => !document.hidden), true)
+  console.log('本地控制视图渲染进程崩溃自愈通过')
   await page.evaluate(() => { localStorage.setItem('test', 'ok'); document.cookie = 'test=ok; Max-Age=600; path=/' })
   console.log('真实网页、入口脱敏、壳重载拦截、强制刷新与取消管理通过')
   native('resize')
